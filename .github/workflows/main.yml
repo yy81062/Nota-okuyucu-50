@@ -1,0 +1,339 @@
+name: APK derle
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Projeyi hazırla (klasörler yüklenmediyse zip'ten aç)
+        shell: bash
+        run: |
+          mkdir -p build-logs dist
+          APP=""
+          if [ -f package.json ] && [ -d android ] && [ -d src ]; then
+            APP="$PWD"
+            echo "Proje depo kökünde bulundu"
+          else
+            # En yüksek sürüm numaralı zip seçilir (v4.2, v4_2, v4-2 yazımları kabul); eşitse en yeni dosya.
+            ZIP=$(find . -maxdepth 2 -iname '*.zip' -not -path './node_modules/*' -not -path './_proje/*' | while read -r f; do v=$(basename "$f" | grep -oiE 'v[0-9]+([._-][0-9]+)*' | tail -1 | tr -d 'vV' | tr '_-' '..'); m=$(stat -c %Y "$f"); printf '%s\t%s\t%s\n' "${v:-0}" "$m" "$f"; done | sort -t"$(printf '\t')" -k1,1V -k2,2n | tail -1 | cut -f3-)
+            if [ -n "$ZIP" ]; then
+              echo "Zip bulundu: $ZIP — açılıyor"
+              rm -rf _proje && mkdir _proje
+              unzip -q -o "$ZIP" -d _proje
+              PJ=$(find _proje -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -1)
+              if [ -n "$PJ" ]; then APP=$(cd "$(dirname "$PJ")" && pwd); fi
+            fi
+          fi
+          if [ -z "$APP" ] || [ ! -d "$APP/android" ] || [ ! -d "$APP/src" ]; then
+            echo "::error::android ve src klasörleri bulunamadı. Telefondan klasör yüklenemez; proje zip dosyasını (NotOkuyucu_v4.0.zip) depoya TEK DOSYA olarak yükleyin."
+            echo "Depodaki dosyalar:"; ls -la
+            exit 1
+          fi
+          echo "APP_DIR=$APP" >> "$GITHUB_ENV"
+          echo "Proje klasörü: $APP"; ls "$APP"
+
+      - name: Ön hazırlık (izin, SDK yolu, lisanslar, imza anahtarı)
+        shell: bash
+        run: |
+          set +e
+          cd "$APP_DIR"
+          chmod +x android/gradlew
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1
+          if ! keytool -list -keystore android/app/debug.keystore -storepass android > /dev/null 2>&1; then
+            echo "debug.keystore yeniden üretiliyor"
+            rm -f android/app/debug.keystore
+            keytool -genkeypair -keystore android/app/debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          exit 0
+
+      - name: Paket sürümlerini otomatik denetle ve düzelt
+        shell: bash
+        run: |
+          cd "$APP_DIR"
+          cat > resolve-deps.mjs <<'RESOLVER_EOF'
+          // resolve-deps.mjs — package.json'daki var olmayan sürümleri otomatik düzeltir.
+          // Her paket için: istenen sürüm npm'de varsa dokunmaz; yoksa aynı ana/alt sürüm hattındaki
+          // en yeni kararlı sürümü (yoksa aynı ana sürümü, yoksa en yenisini) seçer.
+          import {execFileSync} from 'node:child_process';
+          import fs from 'node:fs';
+
+          const parse = v => { const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v); return m ? [+m[1], +m[2], +m[3]] : null; };
+          const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+          /** İstenen aralık için, var olan sürümler arasından en uygununu seç. */
+          export function pick(spec, versions) {
+            const stable = versions.map(v => [v, parse(v)]).filter(x => x[1]).sort((a, b) => cmp(a[1], b[1]));
+            if (!stable.length) return null;
+            const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(spec));
+            const best = list => (list.length ? list[list.length - 1][0] : null);
+            if (m) {
+              const [maj, min] = [+m[1], +m[2]];
+              const sameMinor = stable.filter(x => x[1][0] === maj && x[1][1] === min);
+              const sameMajor = stable.filter(x => x[1][0] === maj);
+              // 0.x sürümlerde alt sürüm de "ana" gibi davranır
+              if (maj === 0 && sameMinor.length) return best(sameMinor);
+              if (sameMajor.length) return best(sameMajor);
+            }
+            return best(stable);
+          }
+
+          const npm = args => {
+            try { return execFileSync('npm', args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim(); }
+            catch { return ''; }
+          };
+
+          function main() {
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const rows = [];
+            for (const section of ['dependencies', 'devDependencies']) {
+              for (const [name, spec] of Object.entries(pkg[section] || {})) {
+                if (/^(file:|git|http|link:|workspace:)/.test(spec)) continue;
+                const ok = npm(['view', `${name}@${spec}`, 'version', '--json']);
+                if (ok) { rows.push([name, spec, spec, 'tamam']); continue; }
+                let all = [];
+                try { all = JSON.parse(npm(['view', name, 'versions', '--json']) || '[]'); } catch {}
+                if (typeof all === 'string') all = [all];
+                const chosen = pick(spec, all);
+                if (chosen) {
+                  pkg[section][name] = chosen;
+                  rows.push([name, spec, chosen, 'DÜZELTİLDİ']);
+                } else {
+                  rows.push([name, spec, spec, 'BULUNAMADI (kayıt defterine ulaşılamadı?)']);
+                }
+              }
+            }
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+            const md = ['### Paket sürüm denetimi', '', '| Paket | İstenen | Kullanılan | Durum |', '|---|---|---|---|',
+              ...rows.map(r => `| ${r.join(' | ')} |`)].join('\n');
+            console.log(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + '\n');
+          }
+
+          if (import.meta.url === `file://${process.argv[1]}`) main();
+          RESOLVER_EOF
+          node resolve-deps.mjs | tee "$GITHUB_WORKSPACE/build-logs/deps.log"
+
+      - name: Bağımlılıkları kur (hata olursa düzeltip yeniden dene)
+        shell: bash
+        run: |
+          cd "$APP_DIR"
+          for i in 1 2 3; do
+            echo "::group::npm kurulum denemesi $i"
+            if [ "$i" -eq 1 ]; then FLAGS="--legacy-peer-deps"; else FLAGS="--legacy-peer-deps --force"; fi
+            npm install $FLAGS --no-audit --no-fund 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/npm-$i.log"
+            code=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$code" -eq 0 ]; then echo "Kurulum tamam (deneme $i)"; exit 0; fi
+            echo "::warning::Deneme $i başarısız; sürümler yeniden denetleniyor"
+            node resolve-deps.mjs | tee -a "$GITHUB_WORKSPACE/build-logs/deps.log"
+            rm -rf node_modules package-lock.json
+            npm cache clean --force > /dev/null 2>&1
+            sleep 5
+          done
+          echo "::error::npm bağımlılıkları 3 denemede kurulamadı"
+          exit 1
+
+      - name: Çevrimdışı erkek ses ekle (Piper + sherpa-onnx) — olmazsa bu özellik atlanır, derleme sürer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cd "$APP_DIR"
+          LOG="$GITHUB_WORKSPACE/build-logs/piper.log"
+          mkdir -p "$GITHUB_WORKSPACE/build-logs" _piper_tmp
+          J=android/app/src/main
+          cleanup() {
+            rm -rf "$J/jniLibs" "$J/java/com/k2fsa" "$J/assets/piper-tr" \
+                   "$J/java/com/kitapokuyucu/PiperTtsModule.kt" "$J/java/com/kitapokuyucu/PiperTtsPackage.kt" .piper-on
+            sed -i 's/\.apply { add(PiperTtsPackage()) }//' "$J/java/com/kitapokuyucu/MainApplication.kt"
+          }
+          skip() {
+            echo "::warning::Piper atlandı: $1"
+            echo "### ⚠️ Çevrimdışı erkek ses (Piper) eklenemedi: $1" >> "$GITHUB_STEP_SUMMARY"
+            echo "Uygulama yine derlenecek; ses Edge (internet) / sistem sesiyle çalışır." >> "$GITHUB_STEP_SUMMARY"
+            cleanup; rm -rf _piper_tmp; exit 0
+          }
+          {
+            if [ ! -f native-piper/PiperTtsModule.kt ]; then skip "native-piper klasörü projede yok"; fi
+
+            echo "== 1) sherpa-onnx Android sürümü aranıyor"
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=30" -o _piper_tmp/rel.json || skip "sürüm listesi alınamadı"
+            ROW=$(python3 - <<'PYEOF'
+          import json, re
+          rels = json.load(open('_piper_tmp/rel.json'))
+          for r in rels:
+              if r.get('prerelease'): continue
+              for a in r.get('assets', []):
+                  if re.match(r'^sherpa-onnx-v[0-9.]+-android\.tar\.bz2$', a['name']):
+                      print(r['tag_name'] + '\t' + a['browser_download_url']); raise SystemExit
+          PYEOF
+            )
+            TAG=$(echo "$ROW" | cut -f1); URL=$(echo "$ROW" | cut -f2)
+            if [ -z "$TAG" ] || [ -z "$URL" ]; then skip "Android paketi bulunamadı"; fi
+            echo "Sürüm: $TAG"; echo "Adres: $URL"
+
+            echo "== 2) yerel kütüphaneler (.so)"
+            curl -fL --retry 3 -o _piper_tmp/sherpa.tar.bz2 "$URL" || skip "sherpa-onnx indirilemedi"
+            mkdir -p _piper_tmp/sherpa && tar xjf _piper_tmp/sherpa.tar.bz2 -C _piper_tmp/sherpa || skip "sherpa-onnx açılamadı"
+            JNI=$(find _piper_tmp/sherpa -type d -name jniLibs | head -1)
+            if [ -z "$JNI" ]; then skip "jniLibs klasörü bulunamadı"; fi
+            mkdir -p "$J/jniLibs" && cp -r "$JNI"/* "$J/jniLibs/"
+            if ! ls "$J"/jniLibs/arm64-v8a/libsherpa-onnx-jni.so > /dev/null 2>&1; then skip "libsherpa-onnx-jni.so yok"; fi
+            ls -R "$J/jniLibs" | head -30
+
+            echo "== 3) Kotlin arayüz dosyası (Tts.kt)"
+            mkdir -p "$J/java/com/k2fsa/sherpa/onnx"
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$TAG/sherpa-onnx/kotlin-api/Tts.kt" \
+              -o "$J/java/com/k2fsa/sherpa/onnx/Tts.kt" || skip "Tts.kt indirilemedi"
+            grep -q "package com.k2fsa.sherpa.onnx" "$J/java/com/k2fsa/sherpa/onnx/Tts.kt" && \
+            grep -q "class OfflineTts(" "$J/java/com/k2fsa/sherpa/onnx/Tts.kt" || skip "Tts.kt beklenen biçimde değil"
+
+            echo "== 4) Türkçe erkek ses modeli"
+            MODEL=""
+            for V in dfki-medium fahrettin-medium fettah-medium; do
+              if curl -fL --retry 3 -o _piper_tmp/model.tar.bz2 \
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-$V.tar.bz2"; then
+                MODEL="$V"; break
+              fi
+            done
+            if [ -z "$MODEL" ]; then skip "Türkçe Piper modeli indirilemedi"; fi
+            mkdir -p _piper_tmp/model && tar xjf _piper_tmp/model.tar.bz2 -C _piper_tmp/model || skip "model açılamadı"
+            MD=$(dirname "$(find _piper_tmp/model -name tokens.txt | head -1)")
+            ONNX=$(find "$MD" -maxdepth 1 -name '*.onnx' | head -1)
+            if [ -z "$ONNX" ] || [ ! -d "$MD/espeak-ng-data" ]; then skip "model dosyaları eksik"; fi
+            mkdir -p "$J/assets/piper-tr"
+            cp "$ONNX" "$MD/tokens.txt" "$J/assets/piper-tr/"
+            cp -r "$MD/espeak-ng-data" "$J/assets/piper-tr/"
+            du -sh "$J/assets/piper-tr"; ls "$J/assets/piper-tr"
+
+            echo "== 5) yerel modül uygulamaya bağlanıyor"
+            cp native-piper/PiperTtsModule.kt native-piper/PiperTtsPackage.kt "$J/java/com/kitapokuyucu/"
+            sed -i 's/PackageList(this).packages\b/PackageList(this).packages.apply { add(PiperTtsPackage()) }/' "$J/java/com/kitapokuyucu/MainApplication.kt"
+            grep -q "PiperTtsPackage" "$J/java/com/kitapokuyucu/MainApplication.kt" || skip "MainApplication.kt yamalanamadı"
+            touch .piper-on
+            echo "### ✅ Çevrimdışı erkek ses eklendi: Piper tr_TR-$MODEL (sherpa-onnx $TAG)" >> "$GITHUB_STEP_SUMMARY"
+          } 2>&1 | tee "$LOG"
+          rm -rf _piper_tmp
+          exit 0
+
+      - name: Derle (hataya göre otomatik onarım ve yeniden deneme)
+        shell: bash
+        run: |
+          set +e
+          cd "$APP_DIR/android"
+          EXTRA=""
+          for i in 1 2 3 4; do
+            echo "::group::Derleme denemesi $i"
+            ./gradlew assembleRelease --no-daemon --stacktrace $EXTRA 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/gradle-$i.log"
+            code=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$code" -eq 0 ]; then echo "Derleme başarılı (deneme $i)"; exit 0; fi
+            LOG="$GITHUB_WORKSPACE/build-logs/gradle-$i.log"
+            echo "::warning::Deneme $i başarısız, hata türü aranıyor..."
+            if [ -f "$APP_DIR/.piper-on" ] && grep -qE "PiperTts|k2fsa|sherpa|piper-tr|libsherpa|libonnxruntime" "$LOG"; then
+              echo "Onarım: Piper derlemeyi bozdu; Piper çıkarılıp yeniden denenecek"
+              J=app/src/main
+              rm -rf "$J/jniLibs" "$J/java/com/k2fsa" "$J/assets/piper-tr" \
+                     "$J/java/com/kitapokuyucu/PiperTtsModule.kt" "$J/java/com/kitapokuyucu/PiperTtsPackage.kt" "$APP_DIR/.piper-on"
+              sed -i 's/\.apply { add(PiperTtsPackage()) }//' "$J/java/com/kitapokuyucu/MainApplication.kt"
+              rm -rf app/build
+              echo "### ⚠️ Piper derlemeyi bozdu, APK Piper'sız üretildi (build-logs/gradle-*.log'a bakın)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if grep -qiE "OutOfMemoryError|Java heap space|GC overhead|Metaspace" "$LOG"; then
+              echo "Onarım: Gradle belleği artırılıyor"
+              sed -i 's/-Xmx[0-9]*m/-Xmx5120m/' gradle.properties
+            fi
+            if grep -qiE "licen[cs]e|Failed to install the following|SDK location not found|NDK .* not|source.properties" "$LOG"; then
+              echo "Onarım: SDK lisansları ve NDK kuruluyor"
+              echo "sdk.dir=$ANDROID_HOME" > local.properties
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "build-tools;34.0.0" "platforms;android-34" > /dev/null 2>&1
+            fi
+            if grep -qiE "Could not resolve|Could not GET|Could not HEAD|Read timed out|Connection reset|Received status code 5|Remote host terminated" "$LOG"; then
+              echo "Onarım: bağımlılıklar yeniden indirilecek"
+              EXTRA="--refresh-dependencies"
+              sleep 20
+            fi
+            if grep -qiE "Unable to resolve module|Cannot find module" "$LOG"; then
+              echo "Onarım: npm paketleri yeniden kuruluyor"
+              (cd .. && npm install --legacy-peer-deps --force --no-audit --no-fund)
+            fi
+            if grep -qiE "Unable to delete directory|corrupt|Could not read workspace metadata|transform" "$LOG"; then
+              echo "Onarım: derleme önbelleği temizleniyor"
+              rm -rf app/build build .gradle ~/.gradle/caches/transforms-* ~/.gradle/caches/build-cache-*
+            fi
+            sleep 5
+          done
+          echo "::error::4 denemede de derlenemedi. build-logs ve özete bakın."
+          exit 1
+
+      - name: APK'yı bul ve adlandır
+        shell: bash
+        run: |
+          APK=$(find "$APP_DIR/android/app/build/outputs" -name '*.apk' | head -1)
+          if [ -z "$APK" ]; then echo "APK bulunamadı"; exit 1; fi
+          mkdir -p dist
+          cp "$APK" "dist/NotOkuyucu-v${{ github.run_number }}.apk"
+          ls -lh dist
+          echo "### ✅ APK hazır: NotOkuyucu-v${{ github.run_number }}.apk ($(du -h dist/*.apk | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: APK'yı yükle (Actions > Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotOkuyucu-apk
+          path: dist/*.apk
+
+      - name: GitHub Releases'e ekle
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Not Okuyucu build ${{ github.run_number }}
+          files: dist/*.apk
+
+      - name: Hata özeti
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### ❌ Derleme başarısız — son hata satırları"
+            echo '```'
+            cat build-logs/*.log 2>/dev/null | grep -iE "error|failed|what went wrong|could not|notarget|not found" | tail -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Günlükleri sakla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build-logs/
